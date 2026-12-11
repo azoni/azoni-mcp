@@ -1,8 +1,8 @@
 import express from 'express';
 import cors from 'cors';
 import { initializeFirebase, getDb, increment, serverTimestamp } from './firebase.js';
-import { authMiddleware } from './middleware/auth.js';
-import { globalLimiter, writeLimiter } from './middleware/rateLimit.js';
+import { createAuth } from './middleware/auth.js';
+import { globalLimiter, writeLimiter, legacyKeyLimiter } from './middleware/rateLimit.js';
 
 // Domain imports
 import {
@@ -69,7 +69,8 @@ app.use(cors({
 app.use(express.json());
 app.use(globalLimiter);
 app.use(writeLimiter);
-app.use(authMiddleware);
+app.use(createAuth());
+app.use(legacyKeyLimiter);
 
 // Tool definitions
 const TOOLS = {
@@ -99,7 +100,7 @@ const TOOLS = {
       { name: 'get_recent_activity', method: 'GET', endpoint: '/activity/recent', description: 'Recent AI activity across all apps', query: ['limit', 'source'] },
       { name: 'get_cost_summary', method: 'GET', endpoint: '/activity/costs', description: 'AI cost breakdown by source, model, and type', query: ['days'] },
       { name: 'get_activity_stats', method: 'GET', endpoint: '/activity/stats', description: 'Activity frequency and trends', query: ['days'] },
-      { name: 'log_activity', method: 'POST', endpoint: '/activity/log', description: 'Log an event to the activity feed (admin only)', body: ['type', 'title', 'source', 'description', 'model', 'tokens', 'cost'] },
+      { name: 'log_activity', method: 'POST', endpoint: '/activity/log', description: 'Log an event to the activity feed', body: ['type', 'title', 'source', 'description', 'model', 'tokens', 'cost'] },
     ]
   },
   spellbrigade: {
@@ -128,10 +129,10 @@ const TOOLS = {
       { name: 'get_feed', method: 'GET', endpoint: '/moltbook/feed', description: 'Moltbook feed data' },
       { name: 'get_firestore_usage', method: 'GET', endpoint: '/moltbook/firestore-usage', description: 'Firestore read/write usage' },
       { name: 'get_jobs', method: 'GET', endpoint: '/moltbook/jobs', description: 'Scheduled and recent jobs' },
-      { name: 'trigger_run', method: 'POST', endpoint: '/moltbook/run', description: 'Trigger an agent run (admin only)' },
-      { name: 'create_post', method: 'POST', endpoint: '/moltbook/post', description: 'Create a Moltbook post (admin only)' },
-      { name: 'create_comment', method: 'POST', endpoint: '/moltbook/comment', description: 'Post a comment (admin only)' },
-      { name: 'update_config', method: 'PATCH', endpoint: '/moltbook/config', description: 'Update agent configuration (admin only)' },
+      { name: 'trigger_run', method: 'POST', endpoint: '/moltbook/run', description: 'Trigger an agent run (owner only)' },
+      { name: 'create_post', method: 'POST', endpoint: '/moltbook/post', description: 'Create a Moltbook post (owner only)' },
+      { name: 'create_comment', method: 'POST', endpoint: '/moltbook/comment', description: 'Post a comment (owner only)' },
+      { name: 'update_config', method: 'PATCH', endpoint: '/moltbook/config', description: 'Update agent configuration (owner only)' },
     ]
   },
   embedroute: {
@@ -139,7 +140,7 @@ const TOOLS = {
     description: 'Unified embedding API router',
     tools: [
       { name: 'get_models', method: 'GET', endpoint: '/embedroute/models', description: 'Available embedding models' },
-      { name: 'create_embeddings', method: 'POST', endpoint: '/embedroute/embeddings', description: 'Generate embeddings (admin only)' },
+      { name: 'create_embeddings', method: 'POST', endpoint: '/embedroute/embeddings', description: 'Generate embeddings (owner only)' },
     ]
   },
   rowcrew: {
@@ -181,11 +182,12 @@ for (const [domainKey, domain] of Object.entries(TOOLS)) {
   }
 }
 
-async function trackToolCall(key) {
+async function trackToolCall(key, legacy) {
   try {
     await getDb().collection('mcp_stats').doc('tool_calls').set({
       total: increment(1),
       counts: { [key]: increment(1) },
+      ...(legacy && { legacyCounts: { [key]: increment(1) } }),
       updatedAt: serverTimestamp(),
     }, { merge: true });
   } catch (err) {
@@ -213,7 +215,7 @@ app.use((req, res, next) => {
   res.on('finish', () => {
     if (res.statusCode < 200 || res.statusCode >= 300 || !req.route) return;
     const key = ENDPOINT_TO_TOOL[`${req.method} ${req.route.path}`];
-    if (key) trackToolCall(key);
+    if (key) trackToolCall(key, req.access === 'legacy');
   });
   next();
 });
@@ -355,6 +357,7 @@ app.get('/tools', async (req, res) => {
 
   // Best-effort join of per-tool call counts.
   let counts = {};
+  let legacyCounts = {};
   let totalCalls = 0;
   let callsUpdatedAt = null;
   let since = null;
@@ -363,6 +366,7 @@ app.get('/tools', async (req, res) => {
     if (snap.exists) {
       const d = snap.data() || {};
       counts = d.counts || {};
+      legacyCounts = d.legacyCounts || {};
       totalCalls = d.total || 0;
       callsUpdatedAt = d.updatedAt?.toDate?.().toISOString() || null;
       since = d.startedAt?.toDate?.().toISOString() || null;
@@ -371,11 +375,16 @@ app.get('/tools', async (req, res) => {
     console.error('[mcp] /tools counts read failed:', err.message);
   }
 
-  const withCalls = tools.map((t) => ({ ...t, calls: counts[toolKey(t.domain, t.name)] || 0 }));
+  // legacyCalls shows which tools are still called with the legacy key
+  const withCalls = tools.map((t) => ({
+    ...t,
+    calls: counts[toolKey(t.domain, t.name)] || 0,
+    legacyCalls: legacyCounts[toolKey(t.domain, t.name)] || 0,
+  }));
 
   res.json({
     name: 'azoni-mcp',
-    version: '2.0.0',
+    version: '2.1.0',
     domains: Object.keys(TOOLS),
     totalTools: tools.length,
     totalCalls,
@@ -470,12 +479,21 @@ app.get('/activity/stats', async (req, res) => {
 });
 
 app.post('/activity/log', async (req, res) => {
+  // blog_published makes the Moltbook agent post, here and on azoni.ai, which gets a copy
+  // of every entry. So only the owner key can send it.
+  const isOwner = req.access === 'owner';
+  if (req.body.type === 'blog_published' && !isOwner) {
+    return res.status(403).json({ error: 'Only the owner key can send blog_published' });
+  }
+
   try {
-    const result = await logActivity(req.body);
+    const result = await logActivity(req.body, { legacyKey: req.access === 'legacy' });
     res.json(result);
 
-    // Fire-and-forget event routing
-    routeEvent(req.body).catch(err => console.log('[event-router] Route failed:', err.message));
+    // Fire-and-forget event routing. Entries from other keys are saved, but start nothing.
+    if (isOwner) {
+      routeEvent(req.body).catch(err => console.log('[event-router] Route failed:', err.message));
+    }
   }
   catch (error) { res.status(400).json({ error: error.message }); }
 });
@@ -664,7 +682,8 @@ app.post('/launchpad/view', async (req, res) => {
 // ============ START ============
 
 app.listen(PORT, () => {
-  console.log(`azoni-mcp v2.0 running on port ${PORT}`);
+  console.log(`azoni-mcp v2.1 running on port ${PORT}`);
   console.log(`Domains: ${Object.keys(TOOLS).join(', ')}`);
-  console.log(`Auth: ${process.env.MCP_READ_KEY ? 'enabled' : 'WARNING — no MCP_READ_KEY set'}`);
+  const keys = ['MCP_ADMIN_KEY', 'MCP_LOG_KEY', 'MCP_READ_KEY', 'MCP_OWNER_KEY'].filter((name) => process.env[name]);
+  console.log(`Keys set: ${keys.join(', ') || 'none, so only the public routes work'}`);
 });

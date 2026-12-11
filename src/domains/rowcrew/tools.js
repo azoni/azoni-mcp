@@ -122,12 +122,11 @@ function parseTimestampMs(raw) {
   return new Date(iso).getTime();
 }
 
-function normalizeSession(id, data = {}) {
+// Distance and time only. Who rowed stays in Row Crew.
+function normalizeSession(data = {}) {
   return {
-    id,
     meters: extractMeters(data),
     timestamp: toIsoTimestamp(extractTimestamp(data)),
-    userId: extractRowerId(data),
   };
 }
 
@@ -248,14 +247,14 @@ async function getRecentSessionsFromCollection(collectionRef, limit = RECENT_LIM
   for (const field of orderAttempts) {
     try {
       const snapshot = await collectionRef.orderBy(field, 'desc').limit(limit).get();
-      return snapshot.docs.map((doc) => normalizeSession(doc.id, doc.data() || {}));
+      return snapshot.docs.map((doc) => normalizeSession(doc.data() || {}));
     } catch {
       // Try the next timestamp candidate.
     }
   }
 
   const snapshot = await collectionRef.orderBy('__name__', 'desc').limit(limit).get();
-  return snapshot.docs.map((doc) => normalizeSession(doc.id, doc.data() || {}));
+  return snapshot.docs.map((doc) => normalizeSession(doc.data() || {}));
 }
 
 function decodeFirestoreValue(value) {
@@ -360,7 +359,7 @@ async function getStatsFromRowCrewFallback() {
   }
 
   const recentSessions = rows
-    .map((row) => normalizeSession(row.id || null, row))
+    .map((row) => normalizeSession(row))
     .sort((a, b) => parseTimestampMs(b.timestamp) - parseTimestampMs(a.timestamp))
     .slice(0, RECENT_LIMIT);
 
