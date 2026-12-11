@@ -4,16 +4,24 @@ import { getDb, serverTimestamp } from '../../firebase.js';
 // Batches page views and flushes to Firestore every 5 minutes
 // instead of writing one doc per page view.
 
-const viewCounters = {};  // { appName: { total: N, pages: { '/': N } } }
+const viewCounters = Object.create(null);  // { appName: { total: N, pages: { '/': N } } }
 const FLUSH_INTERVAL = 5 * 60 * 1000; // 5 minutes
 
+// Keep each save small: check the names, and once a counter is full, count new names
+// as "other" until the next save.
+const APP_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const MAX_APPS = 50;
+const MAX_PAGES = 200; // per app
+const MAX_PAGE_LENGTH = 200;
+
 function incrementView(app, page) {
-  if (!viewCounters[app]) {
-    viewCounters[app] = { total: 0, pages: {} };
-  }
+  if (!viewCounters[app] && Object.keys(viewCounters).length >= MAX_APPS) app = 'other';
+  if (!viewCounters[app]) viewCounters[app] = { total: 0, pages: Object.create(null) };
+  const { pages } = viewCounters[app];
+  let p = typeof page === 'string' && page.startsWith('/') ? page.slice(0, MAX_PAGE_LENGTH) : '/';
+  if (!pages[p] && Object.keys(pages).length >= MAX_PAGES) p = 'other';
   viewCounters[app].total++;
-  const p = page || '/';
-  viewCounters[app].pages[p] = (viewCounters[app].pages[p] || 0) + 1;
+  pages[p] = (pages[p] || 0) + 1;
 }
 
 async function flushViews() {
@@ -46,13 +54,16 @@ async function flushViews() {
     await batch.commit();
     // Reset counters
     for (const app of Object.keys(viewCounters)) {
-      viewCounters[app] = { total: 0, pages: {} };
+      delete viewCounters[app];
     }
   }
 }
 
-// Flush every 5 minutes
-setInterval(flushViews, FLUSH_INTERVAL);
+// Flush every 5 minutes. If a save fails, the counts stay in memory for the next one.
+// unref lets the tests end.
+setInterval(() => {
+  flushViews().catch((err) => console.error('[launchpad] saving views failed:', err.message));
+}, FLUSH_INTERVAL).unref();
 
 // Flush on shutdown
 process.on('SIGTERM', async () => {
@@ -64,6 +75,7 @@ process.on('SIGTERM', async () => {
 
 export async function logView({ app, page }) {
   if (!app) throw new Error('app is required');
+  if (!APP_NAME.test(app)) throw new Error('app must be a short lowercase name');
   incrementView(app, page);
   return { ok: true };
 }
@@ -87,8 +99,8 @@ export async function getStats() {
       .limit(500)
       .get();
 
-    const recentByApp = {};
-    const totalByApp = {};
+    const recentByApp = Object.create(null);
+    const totalByApp = Object.create(null);
     let totalViews24h = 0;
 
     snap.docs.forEach(doc => {

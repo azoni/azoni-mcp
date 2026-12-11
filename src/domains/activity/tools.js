@@ -1,5 +1,22 @@
 import { getDb, serverTimestamp } from '../../firebase.js';
 
+// What an entry may hold: longer text is cut, and a value that can't be right is left out
+const text = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
+const amount = (value, max) => (typeof value === 'number' && value >= 0 && value <= max ? value : null);
+const MAX_COST = 100;
+const MAX_TOKENS = 1e9;
+
+// Apps send a total, or a set: { prompt, completion, total } or { input, output, total }
+function tokenCounts(tokens) {
+  if (typeof tokens === 'number') return amount(tokens, MAX_TOKENS) || null;
+  const counts = {};
+  for (const name of ['prompt', 'completion', 'input', 'output', 'total']) {
+    const count = amount(tokens?.[name], MAX_TOKENS);
+    if (count !== null) counts[name] = count;
+  }
+  return Object.keys(counts).length > 0 ? counts : null;
+}
+
 // ============ RECENT ACTIVITY ============
 
 export async function getRecentActivity(limitCount = 20, source = null) {
@@ -28,6 +45,7 @@ export async function getRecentActivity(limitCount = 20, source = null) {
       tokens: data.tokens || null,
       cost: data.cost ?? null,
       timestamp: data.timestamp?.toDate?.().toISOString() || null,
+      legacyKey: data.legacyKey === true,
     };
   });
 
@@ -52,14 +70,15 @@ export async function getCostSummary(days = 30) {
   let totalCost = 0;
   let totalTokens = 0;
   let totalEvents = 0;
-  const bySource = {};
-  const byModel = {};
-  const byType = {};
+  // The names come from the entries, so these objects have no built-in ones
+  const bySource = Object.create(null);
+  const byModel = Object.create(null);
+  const byType = Object.create(null);
 
   snapshot.docs.forEach(doc => {
     const data = doc.data();
-    const cost = data.cost ?? 0;
-    const tokens = data.tokens?.total ?? 0;
+    const cost = amount(data.cost, MAX_COST) ?? 0;
+    const tokens = amount(data.tokens?.total, MAX_TOKENS) ?? 0;
     const source = data.source || 'unknown';
     const model = data.model || 'unknown';
     const type = data.type || 'unknown';
@@ -141,7 +160,11 @@ async function mirrorToPortfolio(doc) {
   }
 }
 
-export async function logActivity({ type, title, description, source, model, tokens, cost }) {
+// legacyKey marks entries sent with the legacy key, to show which apps still log with it
+export async function logActivity(entry, { legacyKey = false } = {}) {
+  const type = text(entry.type, 64);
+  const title = text(entry.title, 200);
+  const source = text(entry.source, 64);
   if (!type || !title || !source) {
     throw new Error('Missing required fields: type, title, source');
   }
@@ -151,12 +174,13 @@ export async function logActivity({ type, title, description, source, model, tok
     type,
     title,
     source,
-    description: description || '',
-    model: model || null,
-    tokens: tokens || null,
-    cost: cost ?? null,
+    description: text(entry.description, 2000),
+    model: text(entry.model, 100) || null,
+    tokens: tokenCounts(entry.tokens),
+    cost: amount(entry.cost, MAX_COST),
     timestamp: serverTimestamp(),
   };
+  if (legacyKey) doc.legacyKey = true;
 
   const ref = await db.collection('agent_activity').add(doc);
 
@@ -179,7 +203,7 @@ export async function getActivityStats(days = 7) {
     .get();
 
   const dailyCounts = {};
-  let mostActiveSource = {};
+  const mostActiveSource = Object.create(null);
 
   snapshot.docs.forEach(doc => {
     const data = doc.data();
